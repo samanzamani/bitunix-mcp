@@ -17,7 +17,7 @@ This server is designed so that the worst-case blast radius is as small as possi
 | **Credentials via env only** | API keys are read from environment variables, never accepted as tool arguments, never returned in output, and redacted from all error messages. |
 | **Pinned endpoints** | Base URLs (`fapi.bitunix.com`, `openapi.bitunix.com`) are hardcoded constants. Redirects are refused. No user or model input can change where requests go. |
 | **Strict input validation** | Every tool argument is validated with [zod](https://github.com/colinhacks/zod) (symbol format, decimal strings, enums, bounds) before it touches a request. |
-| **Hardened HTTP** | 15s request timeout, 5 MB response cap, HTTPS only. |
+| **Hardened HTTP** | 15s timeout that also covers reading the response body, 5 MB response cap enforced while streaming, HTTPS only. Read-only GET calls retry up to twice on Bitunix rate-limit errors; POST calls (orders) are never retried, so an order cannot be sent twice. |
 | **Secure signing** | Bitunix's double SHA-256 scheme with a `crypto.randomBytes` nonce per request. Secrets never leave the process. |
 
 ### Recommended API key settings on Bitunix
@@ -80,20 +80,28 @@ claude mcp add bitunix -e BITUNIX_API_KEY=... -e BITUNIX_SECRET_KEY=... -- npx -
 | Tool | Description |
 |---|---|
 | `futures_get_tickers` | 24h tickers, optionally filtered by symbols |
-| `futures_get_depth` | Order book bids/asks |
+| `futures_get_depth` | Order book bids/asks. `limit` is one of `1`, `5`, `15`, `50`, `"max"` |
 | `futures_get_kline` | Candlestick data (1m…1M intervals) |
 | `futures_get_funding_rate` | Current funding rate |
+| `futures_get_funding_rate_batch` | Current funding rate for every symbol |
+| `futures_get_funding_rate_history` | Past funding settlements for a symbol |
 | `futures_get_trading_pairs` | Contract specifications |
+| `futures_get_position_tiers` | Leverage / maintenance-margin tiers for a symbol |
 
 ### Futures — account (requires credentials, read-only)
 
 | Tool | Description |
 |---|---|
 | `futures_get_account` | Balance and margin info |
-| `futures_get_positions` | Open positions |
-| `futures_get_history_positions` | Closed positions |
+| `futures_get_leverage_margin_mode` | Leverage and margin mode for a symbol |
+| `futures_get_positions` | Open positions (filter by symbol or positionId) |
+| `futures_get_history_positions` | Closed positions (time range, skip/limit pagination) |
 | `futures_get_pending_orders` | Open orders |
-| `futures_get_history_orders` | Order history |
+| `futures_get_history_orders` | Order history (status, type, time range, pagination, canceled orders) |
+| `futures_get_order_detail` | One order by orderId or clientId |
+| `futures_get_history_trades` | Trade fills |
+| `futures_get_pending_tpsl_orders` | Open take-profit / stop-loss orders |
+| `futures_get_history_tpsl_orders` | Take-profit / stop-loss order history |
 
 ### Spot — public market data
 
@@ -121,6 +129,23 @@ claude mcp add bitunix -e BITUNIX_API_KEY=... -e BITUNIX_SECRET_KEY=... -- npx -
 | `futures_cancel_orders` | Cancel futures orders |
 | `spot_place_order` | Place a spot order |
 | `spot_cancel_orders` | Cancel spot orders |
+
+## Breaking changes
+
+### Unreleased
+
+1. **`futures_get_depth`: `limit` now only accepts `1`, `5`, `15`, `50` or `"max"`.**
+   Before, any whole number from 1 to 200 was accepted, but the Bitunix docs only allow those five values, so other numbers could be rejected by the exchange. Now they are rejected by the server before any request is made.
+   *How to migrate:* use the nearest allowed value (for example `15` instead of `20`, `50` instead of `100`), or `"max"` for the whole book.
+
+2. **`futures_place_order` checks more of the documented rules before sending** (only matters with `BITUNIX_ENABLE_TRADING=true`).
+   It now refuses, without contacting Bitunix: `tradeSide: "CLOSE"` without `positionId`, `tpOrderType: "LIMIT"` without `tpOrderPrice`, and `slOrderType: "LIMIT"` without `slOrderPrice`. These are all marked as required in the Bitunix docs.
+   *How to migrate:* pass the missing field. Calls that already followed the docs behave exactly as before.
+
+3. **Error messages for Bitunix errors now end with a short hint**, for example `Bitunix error 10011: ... (Request timestamp is more than 60 seconds off Bitunix server time. Sync this machine's clock (NTP).)`. The `Bitunix error <code>: <message>` start is unchanged.
+   *How to migrate:* if you match error text, match on the start of the message, not the whole string.
+
+Everything else is additive: new tools and new optional parameters only.
 
 ## Development
 

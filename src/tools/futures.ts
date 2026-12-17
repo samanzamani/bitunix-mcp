@@ -14,10 +14,29 @@ import {
   effectSchema,
   tradeSideSchema,
   stopTypeSchema,
+  futuresDepthLimitSchema,
+  skipSchema,
+  pageLimitSchema,
+  futuresHistoryOrderStatusSchema,
 } from "../schemas.js";
 
 function jsonResult(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+}
+
+/** Copy the defined values of `args` into a query-string map. */
+function toQuery(args: Record<string, string | number | boolean | undefined>): QueryParams {
+  const params: QueryParams = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== undefined) params[key] = String(value);
+  }
+  return params;
+}
+
+function checkTimeRange(startTime?: number, endTime?: number): void {
+  if (startTime !== undefined && endTime !== undefined && startTime > endTime) {
+    throw new Error("startTime must not be later than endTime.");
+  }
 }
 
 export function registerFuturesTools(server: McpServer, client: BitunixClient, config: Config): void {
@@ -47,7 +66,9 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
       description: "Get the order book (bids/asks) for a Bitunix futures symbol.",
       inputSchema: {
         symbol: symbolSchema.describe("Trading pair, e.g. BTCUSDT"),
-        limit: z.number().int().min(1).max(200).optional().describe("Depth levels (max 200)"),
+        limit: futuresDepthLimitSchema
+          .optional()
+          .describe('Depth levels: 1, 5, 15, 50, or "max" (the pair\'s full book)'),
       },
     },
     async ({ symbol, limit }) => {
@@ -113,6 +134,53 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
     }
   );
 
+  server.registerTool(
+    "futures_get_funding_rate_batch",
+    {
+      title: "Futures: get funding rates (all symbols)",
+      description: "Get the current funding rate, mark/index price and next funding time for every futures symbol.",
+      inputSchema: {},
+    },
+    async () => {
+      return jsonResult(await client.publicGet(FUTURES_BASE_URL, "/api/v1/futures/market/funding_rate/batch", {}));
+    }
+  );
+
+  server.registerTool(
+    "futures_get_funding_rate_history",
+    {
+      title: "Futures: get funding rate history",
+      description: "Get past funding settlements (rate and mark price) for a futures symbol.",
+      inputSchema: {
+        symbol: symbolSchema,
+        startTime: timestampMsSchema.optional().describe("Earliest funding settle time (unix ms)"),
+        endTime: timestampMsSchema.optional().describe("Latest funding settle time (unix ms)"),
+        limit: z.number().int().min(1).max(200).optional().describe("Records to return (default 100, max 200)"),
+      },
+    },
+    async (args) => {
+      checkTimeRange(args.startTime, args.endTime);
+      return jsonResult(
+        await client.publicGet(FUTURES_BASE_URL, "/api/v1/futures/market/get_funding_rate_history", toQuery(args))
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_position_tiers",
+    {
+      title: "Futures: get position tiers",
+      description:
+        "Get the leverage / maintenance-margin tiers for a futures symbol (how max leverage shrinks as position size grows).",
+      inputSchema: { symbol: symbolSchema },
+    },
+    async ({ symbol }) => {
+      return jsonResult(
+        await client.publicGet(FUTURES_BASE_URL, "/api/v1/futures/position/get_position_tiers", { symbol })
+      );
+    }
+  );
+
   // ---- Private, read-only ----
 
   server.registerTool(
@@ -139,13 +207,18 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
     {
       title: "Futures: get open positions",
       description: "Get current open futures positions. Requires API credentials.",
-      inputSchema: { symbol: symbolSchema.optional() },
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        positionId: orderIdSchema.optional().describe("Return only this position"),
+      },
     },
-    async ({ symbol }) => {
-      const params: QueryParams = {};
-      if (symbol) params.symbol = symbol;
+    async (args) => {
       return jsonResult(
-        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/position/get_pending_positions", params)
+        await client.privateGet(
+          FUTURES_BASE_URL,
+          "/api/v1/futures/position/get_pending_positions",
+          toQuery(args)
+        )
       );
     }
   );
@@ -154,14 +227,25 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
     "futures_get_history_positions",
     {
       title: "Futures: get position history",
-      description: "Get closed/historical futures positions. Requires API credentials.",
-      inputSchema: { symbol: symbolSchema.optional() },
+      description:
+        "Get closed/historical futures positions, paginated with skip/limit (default 10, max 100). Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        positionId: orderIdSchema.optional(),
+        startTime: timestampMsSchema.optional().describe("Earliest position creation time (unix ms)"),
+        endTime: timestampMsSchema.optional().describe("Latest position creation time (unix ms)"),
+        skip: skipSchema.optional().describe("Records to skip (default 0)"),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
+      },
     },
-    async ({ symbol }) => {
-      const params: QueryParams = {};
-      if (symbol) params.symbol = symbol;
+    async (args) => {
+      checkTimeRange(args.startTime, args.endTime);
       return jsonResult(
-        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/position/get_history_positions", params)
+        await client.privateGet(
+          FUTURES_BASE_URL,
+          "/api/v1/futures/position/get_history_positions",
+          toQuery(args)
+        )
       );
     }
   );
@@ -174,24 +258,18 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
       inputSchema: {
         symbol: symbolSchema.optional(),
         orderId: orderIdSchema.optional(),
+        clientId: orderIdSchema.optional(),
         status: z.enum(["NEW", "PART_FILLED"]).optional(),
         startTime: timestampMsSchema.optional(),
         endTime: timestampMsSchema.optional(),
-        skip: z.number().int().min(0).optional(),
-        limit: z.number().int().min(1).max(100).optional(),
+        skip: skipSchema.optional(),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
       },
     },
     async (args) => {
-      const params: QueryParams = {};
-      if (args.symbol) params.symbol = args.symbol;
-      if (args.orderId) params.orderId = args.orderId;
-      if (args.status) params.status = args.status;
-      if (args.startTime !== undefined) params.startTime = String(args.startTime);
-      if (args.endTime !== undefined) params.endTime = String(args.endTime);
-      if (args.skip !== undefined) params.skip = String(args.skip);
-      if (args.limit !== undefined) params.limit = String(args.limit);
+      checkTimeRange(args.startTime, args.endTime);
       return jsonResult(
-        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_pending_orders", params)
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_pending_orders", toQuery(args))
       );
     }
   );
@@ -200,14 +278,133 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
     "futures_get_history_orders",
     {
       title: "Futures: get order history",
-      description: "Get historical futures orders. Requires API credentials.",
-      inputSchema: { symbol: symbolSchema.optional() },
+      description:
+        "Get historical futures orders (last 90 days), paginated with skip/limit (default 10, max 100). " +
+        "Set queryCanceled=true to get only orders canceled in the last 3 days. Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        orderId: orderIdSchema.optional(),
+        clientId: orderIdSchema.optional(),
+        status: futuresHistoryOrderStatusSchema.optional(),
+        type: futuresOrderTypeSchema.optional().describe("LIMIT or MARKET (default: all)"),
+        startTime: timestampMsSchema.optional(),
+        endTime: timestampMsSchema.optional(),
+        skip: skipSchema.optional(),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
+        queryCanceled: z
+          .boolean()
+          .optional()
+          .describe("true: only orders canceled in the last 3 days. Default false (excludes canceled)"),
+      },
     },
-    async ({ symbol }) => {
-      const params: QueryParams = {};
-      if (symbol) params.symbol = symbol;
+    async (args) => {
+      checkTimeRange(args.startTime, args.endTime);
       return jsonResult(
-        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_history_orders", params)
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_history_orders", toQuery(args))
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_order_detail",
+    {
+      title: "Futures: get order detail",
+      description: "Get one futures order by orderId or clientId. Requires API credentials.",
+      inputSchema: {
+        orderId: orderIdSchema.optional(),
+        clientId: orderIdSchema.optional(),
+      },
+    },
+    async (args) => {
+      if (!args.orderId && !args.clientId) throw new Error("Provide orderId or clientId.");
+      return jsonResult(
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_order_detail", toQuery(args))
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_history_trades",
+    {
+      title: "Futures: get trade (fill) history",
+      description:
+        "Get futures trade fills, paginated with skip/limit (default 10, max 100). Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        orderId: orderIdSchema.optional(),
+        positionId: orderIdSchema.optional(),
+        startTime: timestampMsSchema.optional(),
+        endTime: timestampMsSchema.optional(),
+        skip: skipSchema.optional(),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
+      },
+    },
+    async (args) => {
+      checkTimeRange(args.startTime, args.endTime);
+      return jsonResult(
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/trade/get_history_trades", toQuery(args))
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_leverage_margin_mode",
+    {
+      title: "Futures: get leverage and margin mode",
+      description: "Get the current leverage and margin mode (ISOLATION/CROSS) for a symbol. Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema,
+        marginCoin: coinSchema.optional().describe("Margin coin (default USDT)"),
+      },
+    },
+    async ({ symbol, marginCoin }) => {
+      return jsonResult(
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/account/get_leverage_margin_mode", {
+          symbol,
+          marginCoin: marginCoin ?? "USDT",
+        })
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_pending_tpsl_orders",
+    {
+      title: "Futures: get open TP/SL orders",
+      description:
+        "Get open take-profit / stop-loss orders, paginated with skip/limit (default 10, max 100). Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        positionId: orderIdSchema.optional(),
+        skip: skipSchema.optional(),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
+      },
+    },
+    async (args) => {
+      return jsonResult(
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/tpsl/get_pending_orders", toQuery(args))
+      );
+    }
+  );
+
+  server.registerTool(
+    "futures_get_history_tpsl_orders",
+    {
+      title: "Futures: get TP/SL order history",
+      description:
+        "Get historical take-profit / stop-loss orders, paginated with skip/limit (default 10, max 100). Requires API credentials.",
+      inputSchema: {
+        symbol: symbolSchema.optional(),
+        startTime: timestampMsSchema.optional(),
+        endTime: timestampMsSchema.optional(),
+        skip: skipSchema.optional(),
+        limit: pageLimitSchema.optional().describe("Records to return (default 10, max 100)"),
+      },
+    },
+    async (args) => {
+      checkTimeRange(args.startTime, args.endTime);
+      return jsonResult(
+        await client.privateGet(FUTURES_BASE_URL, "/api/v1/futures/tpsl/get_history_orders", toQuery(args))
       );
     }
   );
@@ -247,6 +444,15 @@ export function registerFuturesTools(server: McpServer, client: BitunixClient, c
     async (args) => {
       if (args.orderType === "LIMIT" && !args.price) {
         throw new Error("price is required for LIMIT orders.");
+      }
+      if (args.tradeSide === "CLOSE" && !args.positionId) {
+        throw new Error("positionId is required when tradeSide is CLOSE.");
+      }
+      if (args.tpOrderType === "LIMIT" && !args.tpOrderPrice) {
+        throw new Error("tpOrderPrice is required when tpOrderType is LIMIT.");
+      }
+      if (args.slOrderType === "LIMIT" && !args.slOrderPrice) {
+        throw new Error("slOrderPrice is required when slOrderType is LIMIT.");
       }
       const body: Record<string, unknown> = {
         symbol: args.symbol,

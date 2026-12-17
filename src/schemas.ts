@@ -43,3 +43,26 @@ export const futuresOrderTypeSchema = z.enum(["LIMIT", "MARKET"]);
 export const effectSchema = z.enum(["GTC", "IOC", "FOK", "POST_ONLY"]);
 export const tradeSideSchema = z.enum(["OPEN", "CLOSE"]);
 export const stopTypeSchema = z.enum(["MARK_PRICE", "LAST_PRICE"]);
+
+/**
+ * Futures order book depth levels. The Bitunix docs allow only these values;
+ * "max" returns the deepest book the pair supports.
+ */
+export const futuresDepthLimitSchema = z.union([
+  z.literal(1),
+  z.literal(5),
+  z.literal(15),
+  z.literal(50),
+  z.literal("max"),
+]);
+
+/** skip/limit pagination used by the futures history endpoints (limit max 100). */
+export const skipSchema = z.number().int().min(0).max(1_000_000);
+export const pageLimitSchema = z.number().int().min(1).max(100);
+
+export const futuresHistoryOrderStatusSchema = z.enum([
+  "FILLED",
+  "CANCELED",
+  "PART_FILLED_CANCELED",
+  "EXPIRED",
+]);
